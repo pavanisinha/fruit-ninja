@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Finger Slice</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#14103a;color:#fff;font-family:"Trebuchet MS",sans-serif}
+canvas{width:100%;height:100%;display:block}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#14103acc;text-align:center;padding:16px}
+h1{font-size:3.5rem;margin:0}
+button{font:inherit;font-size:1.2rem;padding:10px 28px;border:0;border-radius:30px;background:#5dff8a;color:#14103a;cursor:pointer}
+#menu,#pop{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;overflow:auto}
+#menu{background:repeating-linear-gradient(90deg,#0000 0 118px,#5a2c1066 118px 124px),repeating-linear-gradient(93deg,#b9804a 0 23px,#a86c3c 23px 41px,#c18b52 41px 67px)}
+#pop{background:#200f0599}
+#pop[hidden],button[hidden]{display:none}
+.board{position:relative;margin:auto;width:min(340px,86vw);padding:52px 20px 18px;box-sizing:border-box;border:12px solid #e8bd80;border-radius:28px;background:#fce3b0;box-shadow:inset 0 0 0 3px #fff3cf,inset 0 0 30px #c9925066,0 8px 0 #84442e,0 20px 40px #0008;color:#7a4a22;text-align:center}
+h1{position:absolute;top:-30px;left:10%;right:10%;margin:0;padding:8px;font:bold 1.9rem Impact,"Arial Narrow",sans-serif;color:#ffefd0;background:linear-gradient(#d4533a,#a82c24);border-bottom:5px solid #e89a32;border-radius:8px 8px 30px 30px;box-shadow:0 5px 0 #0003}
+#final{font:bold 3.5rem Impact,sans-serif;margin:0;color:#b83a28}
+button{font:bold 1.25rem Impact,"Arial Narrow",sans-serif;letter-spacing:1px;text-transform:uppercase;color:#f4ffe8;background:linear-gradient(#b8d465,#7f9e38);border:5px solid #777067;border-radius:14px;box-shadow:inset 0 3px 0 #ffffff66,0 6px 0 #c9a271;text-shadow:0 2px 2px #0006;margin:6px;padding:8px 20px;cursor:pointer}
+.wide{display:block;width:80%;margin:12px auto}
+.teal{background:linear-gradient(#72cf94,#46996c)}
+#pause{position:fixed;top:14px;left:50%;transform:translateX(-50%)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="pause" hidden>Pause</button>
+<div id="menu">
+  <div class="board">
+    <h1>Finger Slice</h1>
+    <p id="final" hidden></p>
+    <p id="msg">Swipe your index finger quickly through the fruit and avoid the bombs.</p>
+    <button class="wide teal" data-l="0">Easy</button>
+    <button class="wide" data-l="1">Medium</button>
+    <button class="wide" data-l="2">Hard</button>
+  </div>
+</div>
+<div id="pop" hidden>
+  <div class="board">
+    <h1 id="popTitle">Pause</h1>
+    <div id="main">
+      <button class="wide teal" id="resume">▶ Resume</button>
+      <button class="wide" id="restart">↻ Restart</button>
+      <button class="wide" id="home">⌂ Home</button>
+      <button class="wide teal" id="settings">⚙ Settings</button>
+    </div>
+    <div id="opts" hidden>
+      <button class="wide" id="sound">Sound: on</button>
+      <p>Slice sensitivity<br><input id="sens" type="range" min="1" max="9" value="5"></p>
+      <button class="wide teal" id="back">Back</button>
+    </div>
+  </div>
+</div>
+<script type="module">
+import {HandLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const c = document.getElementById('c'), g = c.getContext('2d');
+const menu = document.getElementById('menu'), msg = document.getElementById('msg');
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+
+let tracker, playing = false, fruits = [], bits = [], tips = [], trail = [], seen = -1, seenAt = 0;
+const final = document.getElementById('final');
+let best = 0, score, lives, level, timer = 0, last = 0;
+const pauseBtn = document.getElementById('pause');
+const $ = id => document.getElementById(id);
+let paused = false, soundOn = true, audio;
+function setPaused(on) {
+  paused = on; trail = [];
+  $('pop').hidden = !on; pauseBtn.hidden = on;
+  $('main').hidden = false; $('opts').hidden = true; $('popTitle').textContent = 'Pause';
+}
+pauseBtn.onclick = () => setPaused(true);
+$('resume').onclick = () => setPaused(false);
+$('restart').onclick = () => start();
+$('home').onclick = () => {
+  setPaused(false); playing = false; pauseBtn.hidden = true;
+  fruits = []; bits = []; halves = [];
+  document.querySelector('#menu h1').textContent = 'Finger Slice';
+  $('final').hidden = true; $('msg').textContent = 'Pick a level to play.';
+  menu.style.display = 'flex';
+};
+$('settings').onclick = () => { $('main').hidden = true; $('opts').hidden = false; $('popTitle').textContent = 'Settings'; };
+$('back').onclick = () => setPaused(true);
+$('sound').onclick = () => { soundOn = !soundOn; $('sound').textContent = 'Sound: ' + (soundOn ? 'on' : 'off'); };
+addEventListener('keydown', e => {
+  if (playing && (e.key === 'p' || e.key === 'Escape')) setPaused(!paused);
+});
+function beep(freq) {
+  if (!soundOn || !audio) return;
+  const o = audio.createOscillator(), v = audio.createGain(), t = audio.currentTime;
+  o.type = 'triangle'; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(freq / 4, t + .15);
+  v.gain.setValueAtTime(.2, t); v.gain.exponentialRampToValueAtTime(.001, t + .18);
+  o.connect(v).connect(audio.destination); o.start(t); o.stop(t + .2);
+}
+function start() {
+  score = 0; lives = 3; fruits = []; bits = []; halves = []; trail = []; timer = 0;
+  setPaused(false); menu.style.display = 'none'; playing = true;
+}
+
+// fruit art: size is relative to an apple
+const F = (size, shape, skin, flesh, extra) => ({size, shape, skin:skin.split(' '), flesh, juice:flesh, extra});
+const KINDS = [
+  F(1, 'round', '#ff8a75 #c8102e #5c0512', '#fdf0c4', 'core'),
+  F(1, 'round', '#ffd27a #f57c00 #9a3d00', '#ffa31a', 'citrus'),
+  F(1.7, 'round', '#8fd36a #2e7d32 #0c3b12', '#ee3b4b', 'melon'),
+  F(.8, 'lemon', '#fffbb0 #f5d000 #a07f00', '#fff27a', 'citrus'),
+  F(.75, 'oval', '#b89464 #7a5530 #3d2813', '#8cc63f', 'kiwi'),
+  F(1.3, 'banana', '#fff59a #ffd81f #a67c00', '#fff3c4', ''),
+  F(1.5, 'oval', '#ffe070 #d99a12 #6e4a05', '#ffe45c', 'pineapple'),
+  F(1.2, 'round', '#a9774a #6b3f1f #2e1807', '#fbfaf2', 'coconut'),
+  F(.95, 'round', '#ffd59a #ff8a65 #b8324a', '#ffc15e', 'pit'),
+  F(.95, 'round', '#e4f7a1 #9ccc3c #4d7a12', '#ff8a94', 'core'),
+  F(.65, 'berry', '#ff7b6b #e0142c #7a0514', '#ff7a80', 'berry'),
+  F(1.1, 'pear', '#f4f7a0 #bfd13a #6b7d0f', '#fbf6d0', 'core')
+];
+function path(x, shape) {
+  x.beginPath();
+  if (shape === 'round') x.arc(0, 0, 96, 0, 7);
+  if (shape === 'oval') x.ellipse(0, 6, 74, 94, 0, 0, 7);
+  if (shape === 'lemon') { x.moveTo(-108, 0); x.bezierCurveTo(-60, -98, 60, -98, 108, 0); x.bezierCurveTo(60, 98, -60, 98, -108, 0); }
+  if (shape === 'banana') { x.moveTo(-100, -40); x.quadraticCurveTo(0, 30, 98, -62); x.quadraticCurveTo(80, 90, -10, 76); x.quadraticCurveTo(-85, 60, -100, -40); }
+  if (shape === 'berry') { x.moveTo(0, 100); x.bezierCurveTo(-60, 65, -115, -20, -75, -65); x.bezierCurveTo(-45, -95, 45, -95, 75, -65); x.bezierCurveTo(115, -20, 60, 65, 0, 100); }
+  if (shape === 'pear') { x.moveTo(0, -95); x.bezierCurveTo(55, -95, 30, -25, 65, 5); x.bezierCurveTo(120, 60, 60, 100, 0, 100); x.bezierCurveTo(-60, 100, -120, 60, -65, 5); x.bezierCurveTo(-30, -25, -55, -95, 0, -95); }
+  x.closePath();
+}
+function sprite(k, cut) {
+  const a = document.createElement('canvas'); a.width = a.height = 300;
+  const x = a.getContext('2d'); x.translate(150, 165);
+  const oval = (px, py, rx, ry, fill, rot = 0) => { x.fillStyle = fill; x.beginPath(); x.ellipse(px, py, rx, ry, rot, 0, 7); x.fill(); };
+  const shade = x.createRadialGradient(-35, -40, 5, 0, 0, 110);
+  k.skin.forEach((col, i) => shade.addColorStop(i / 2, col));
+  path(x, k.shape); x.fillStyle = shade; x.fill();
+  const e = k.extra;
+  if (cut) {
+    if (e === 'melon' || e === 'coconut') { x.save(); x.scale(.9, .9); path(x, k.shape); x.fillStyle = e === 'melon' ? '#e8f5c8' : '#d9c3a0'; x.fill(); x.restore(); }
+    x.save(); x.scale(.82, .82); path(x, k.shape); x.fillStyle = k.flesh; x.fill(); x.restore();
+    if (e === 'pit') oval(0, 0, 26, 34, '#8a3b1c');
+    else if (e === 'coconut') oval(0, 0, 40, 40, '#d8ecf0');
+    else if (e) {
+      if (e === 'kiwi' || e === 'pineapple') oval(0, 4, 20, 28, '#fff3bd');
+      if (e === 'berry') oval(0, 0, 18, 45, '#ffd9d9');
+      for (let i = 0; i < 12; i++) {
+        const q = i * Math.PI / 6, c = Math.cos(q), n = Math.sin(q);
+        if (e === 'citrus' || e === 'pineapple') {
+          x.strokeStyle = '#fff6dc'; x.lineWidth = 3; x.beginPath();
+          x.moveTo(0, 0); x.lineTo(c * 58, n * 58); x.stroke();
+        } else {
+          const d = e === 'melon' ? 52 : e === 'kiwi' ? 34 : 22;
+          oval(c * d, n * d, 4, 7, '#2b1608', q + 1.57);
+        }
+      }
+    }
+    return a;
+  }
+  x.save(); path(x, k.shape); x.clip();
+  if (e === 'melon') {
+    x.strokeStyle = '#0c3b12aa'; x.lineWidth = 11;
+    for (const b of [-70, -30, 10, 50]) { x.beginPath(); x.moveTo(b*.4, -96); x.quadraticCurveTo(b*2.1, 0, b*.4, 96); x.stroke(); }
+  }
+  if (e === 'pineapple') {
+    x.strokeStyle = '#7a4d0599'; x.lineWidth = 4;
+    for (let d = -200; d <= 200; d += 34) for (const m of [1, -1]) { x.beginPath(); x.moveTo(d - 100*m, -100); x.lineTo(d + 100*m, 100); x.stroke(); }
+  }
+  if (e === 'berry') for (let y = -55; y < 80; y += 30) for (let px = -70 + (y & 1) * 14; px < 75; px += 30) oval(px, y, 3, 5, '#ffe27a');
+  if (e === 'coconut') for (let i = 0; i < 350; i++) {
+    const px = Math.random()*200-100, py = Math.random()*200-100;
+    x.strokeStyle = i % 2 ? '#2e180788' : '#d4a87488'; x.lineWidth = 2;
+    x.beginPath(); x.moveTo(px, py); x.lineTo(px + 6, py + 14); x.stroke();
+  }
+  if (k.shape === 'lemon' || e === 'citrus') for (let i = 0; i < 400; i++) oval(Math.random()*220-110, Math.random()*200-100, 1.6, 1.6, '#ffffff55');
+  const rim = x.createRadialGradient(-20, -25, 45, 0, 0, 118);
+  rim.addColorStop(0, '#0000'); rim.addColorStop(1, '#1a080077');
+  x.fillStyle = rim; x.fillRect(-150, -150, 300, 300);
+  for (let i = 0; i < 1800; i++) oval(Math.random()*220-110, Math.random()*220-110, 1, 1, i % 3 ? '#00000022' : '#ffffff33');
+  x.strokeStyle = '#ffffff30'; x.lineWidth = 9; x.beginPath(); x.arc(0, 0, 82, .3, 1.7); x.stroke();
+  x.restore();
+  if (e === 'pit') { x.strokeStyle = '#a8283c99'; x.lineWidth = 5; x.beginPath(); x.moveTo(0, -94); x.quadraticCurveTo(36, -20, 6, 80); x.stroke(); }
+  const shine = x.createRadialGradient(-30, -35, 0, -30, -35, 38);
+  shine.addColorStop(0, '#ffffffaa'); shine.addColorStop(1, '#ffffff00');
+  oval(-30, -35, 38, 38, shine);
+  if (e === 'pineapple') for (const q of [-.8, -.4, 0, .4, .8]) oval(Math.sin(q)*45, -118, 11, 42 - Math.abs(q)*12, '#3f8f2c', q);
+  else if (e === 'berry') for (const q of [-1.2, -.6, 0, .6, 1.2]) oval(Math.sin(q)*34, -70 + Math.abs(q)*4, 9, 27, '#3f9b32', q);
+  else if (k.shape === 'banana') { oval(-99, -43, 9, 13, '#5a3412', -.5); oval(98, -64, 8, 16, '#6b7d0f', .4); }
+  else if (e !== 'coconut' && e !== 'kiwi' && k.shape !== 'lemon') {
+    x.strokeStyle = '#5a3412'; x.lineWidth = 8; x.lineCap = 'round';
+    x.beginPath(); x.moveTo(0, -90); x.quadraticCurveTo(0, -112, 14, -122); x.stroke();
+    oval(34, -108, 26, 11, '#3f9b32', -.4);
+  }
+  return a;
+}
+KINDS.forEach(k => { k.whole = sprite(k); k.cut = sprite(k, true); });
+let halves = [];
+
+async function setup() {
+  if (!video.srcObject) {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,frameRate:{ideal:60}}});
+    await video.play();
+  }
+  if (!tracker) {
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    tracker = await HandLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", delegate:"GPU"},
+      runningMode:"VIDEO", numHands:1, minHandDetectionConfidence:.3, minHandPresenceConfidence:.3, minTrackingConfidence:.3
+    });
+  }
+}
+
+document.querySelectorAll('button[data-l]').forEach(b => b.onclick = async () => {
+  audio ||= new AudioContext();
+  msg.textContent = 'Starting camera…';
+  try { await setup(); }
+  catch (e) { msg.textContent = 'Could not start: ' + e.message + '. Allow the camera, check your internet, and try again.'; return; }
+  level = +b.dataset.l; start();
+});
+
+function spawn() {
+  const w = c.width, h = c.height, x = w * (.15 + Math.random() * .7);
+  const kind = KINDS[Math.random() * KINDS.length | 0];
+  const bomb = Math.random() < [.1,.18,.25][level];
+  const unit = Math.max(34, h * .07);
+  fruits.push({
+    x, y: h + 50, unit, bomb, kind, angle: 0,
+    r: unit * (bomb ? 1 : kind.size),
+    vx: (w/2 - x) * (.2 + Math.random() * .3),
+    vy: -h * (1.15 + Math.random() * .25)
+  });
+}
+
+// distance from a point to a swipe
+function dist(p, a, b) {
+  const dx = b.x-a.x, dy = b.y-a.y;
+  const t = Math.max(0, Math.min(1, ((p.x-a.x)*dx + (p.y-a.y)*dy) / (dx*dx + dy*dy || 1)));
+  return Math.hypot(p.x - a.x - t*dx, p.y - a.y - t*dy);
+}
+
+function circle(x, y, r, color) {
+  g.fillStyle = color; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+}
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = paused ? 0 : Math.min((now - last) / 1000, .05); last = now;
+  if (c.width !== innerWidth || c.height !== innerHeight) { c.width = innerWidth; c.height = innerHeight; }
+  const w = c.width, h = c.height;
+  g.clearRect(0, 0, w, h);
+  if (!video.videoWidth || !tracker) return;
+
+  // mirrored webcam, cropped to fill the screen
+  const s = Math.max(w / video.videoWidth, h / video.videoHeight);
+  const vw = video.videoWidth * s, vh = video.videoHeight * s, ox = (w-vw)/2, oy = (h-vh)/2;
+  g.save(); g.translate(w, 0); g.scale(-1, 1); g.drawImage(video, ox, oy, vw, vh); g.restore();
+
+  // read the hands only when the camera has a new frame
+  let swipes = [];
+  if (video.currentTime !== seen) {
+    seen = video.currentTime;
+    const gap = Math.max((now - seenAt) / 1000, .001); seenAt = now;
+    const found = tracker.detectForVideo(video, now).landmarks
+      .map(hand => ({x: w - (ox + hand[8].x * vw), y: oy + hand[8].y * vh}));
+    // follow the single index fingertip at every speed; only fast moves cut
+    if (found.length && tips.length) {
+      const from = tips[0], t = found[0];
+      const d = Math.hypot(t.x-from.x, t.y-from.y);
+      if (d < w * .5) {
+        trail.push({a:from, b:t, at:now});
+        if (d / gap > h * (1 - $('sens').value / 10)) swipes.push([from, t]);
+      }
+    }
+    tips = found;
+  }
+  trail = trail.filter(l => now - l.at < 180);
+  g.strokeStyle = g.shadowColor = '#5dff8a'; g.shadowBlur = 20; g.lineCap = 'round';
+  for (const l of trail) {
+    g.lineWidth = 12 * (1 - (now - l.at) / 180);
+    g.beginPath(); g.moveTo(l.a.x, l.a.y); g.lineTo(l.b.x, l.b.y); g.stroke();
+  }
+  g.shadowBlur = 0;
+  tips.forEach(t => circle(t.x, t.y, 10, '#fff'));
+  if (!playing) return;
+
+  if (paused) swipes = [];
+  timer -= dt;
+  if (!paused && timer <= 0) { spawn(); timer = [1.4, 1, .7][level]; }
+
+  const gravity = h * .9;
+  for (const f of fruits) {
+    f.vy += gravity * dt; f.x += f.vx * dt; f.y += f.vy * dt;
+    if (swipes.some(([a, b]) => dist(f, a, b) < f.r)) {
+      f.gone = true; beep(f.bomb ? 120 : 900);
+      if (f.bomb) lives--; else score += 10;
+      if (!f.bomb) for (const side of [-1, 1])
+        halves.push({x:f.x, y:f.y, r:f.r, kind:f.kind, side, vx:f.vx + side*160, vy:-150, angle:0});
+      for (let i = 0; i < 18; i++) bits.push({
+        x:f.x, y:f.y, vx:(Math.random()-.5)*500, vy:(Math.random()-.7)*500,
+        life:.8, color: f.bomb ? '#999' : f.kind.juice
+      });
+    } else if (f.y > h + 60 && f.vy > 0) {
+      f.gone = true;
+      if (!f.bomb) lives--;
+    }
+    if (f.gone) continue;
+    if (f.bomb) {
+      circle(f.x, f.y, f.r, '#15151a');
+      circle(f.x - f.r*.35, f.y - f.r*.35, f.r*.2, '#ffffff55');
+      circle(f.x, f.y - f.r, 9, '#ffa62b');
+      g.fillStyle = '#ff4d5e'; g.font = `bold ${f.r}px sans-serif`; g.textAlign = 'center';
+      g.fillText('✕', f.x, f.y + f.r * .35);
+    } else {
+      f.angle += dt * f.vx * .01;
+      g.save(); g.translate(f.x, f.y); g.rotate(f.angle);
+      const k = f.r / 100;
+      g.drawImage(f.kind.whole, -150*k, -165*k, 300*k, 300*k); g.restore();
+    }
+  }
+  for (const p of halves) {
+    p.vy += gravity * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.angle += p.side * dt * 3;
+    const k = p.r / 100;
+    g.save(); g.translate(p.x, p.y); g.rotate(p.angle);
+    g.beginPath(); g.rect(p.side < 0 ? -p.r*1.2 : 0, -p.r*1.2, p.r*1.2, p.r*2.4); g.clip();
+    g.drawImage(p.kind.cut, -150*k, -165*k, 300*k, 300*k); g.restore();
+  }
+  halves = halves.filter(p => p.y < h + 100);
+  fruits = fruits.filter(f => !f.gone);
+
+  for (const p of bits) {
+    p.vy += gravity * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+    circle(p.x, p.y, Math.max(0, p.life * 8), p.color);
+  }
+  bits = bits.filter(p => p.life > 0);
+
+  g.font = 'bold 34px Georgia'; g.textAlign = 'left';
+  g.lineWidth = 6; g.strokeStyle = '#4a240c';
+  g.strokeText('Score ' + score, 20, 44); g.fillStyle = '#ffe6ad'; g.fillText('Score ' + score, 20, 44);
+  g.font = '46px sans-serif'; g.textAlign = 'right';
+  for (let i = 0; i < 3; i++) {
+    const x = w - 20 - (2 - i) * 46;
+    g.strokeText('♥', x, 50); g.fillStyle = i < lives ? '#ff3b5c' : '#6b6488'; g.fillText('♥', x, 50);
+  }
+  if (lives <= 0) {
+    playing = false; pauseBtn.hidden = true;
+    best = Math.max(best, score);
+    document.querySelector('#menu h1').textContent = 'Game Over';
+    final.textContent = score; final.hidden = false;
+    msg.textContent = `Best: ${best}. Pick a level to play again.`;
+    menu.style.display = 'flex';
+  }
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
